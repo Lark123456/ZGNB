@@ -76,6 +76,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_STAGES,
         help=f"要执行的阶段，逗号分隔，默认 {DEFAULT_STAGES}",
     )
+    analyze.add_argument(
+        "--work-dir",
+        default=None,
+        help="工作缓存根目录；实际使用 <根目录>/<场次名>，默认 <场次>/_work",
+    )
 
     transcribe_group = analyze.add_argument_group("转写")
     transcribe_group.add_argument(
@@ -174,7 +179,17 @@ def build_parser() -> argparse.ArgumentParser:
     cut.add_argument(
         "--out-dir",
         default=None,
-        help="浓缩版输出目录；默认写入场次的 _work 目录",
+        help="浓缩版输出目录；默认写入该场次的工作目录",
+    )
+    cut.add_argument(
+        "--work-dir",
+        default=None,
+        help="工作缓存根目录；实际使用 <根目录>/<场次名>，默认 <场次>/_work",
+    )
+    cut.add_argument(
+        "--clean-clips",
+        action="store_true",
+        help="成片生成并校验时长成功后删除该场次的 clips 目录，默认关闭",
     )
     return parser
 
@@ -228,6 +243,7 @@ def _validate_numeric(args: argparse.Namespace) -> None:
 
 
 def find_scene_folders(root: Path) -> list[Path]:
+    root = Path(root).expanduser().resolve()
     if not root.is_dir():
         raise CutterError(f"批处理根目录不存在：{root}")
     folders: list[Path] = []
@@ -249,12 +265,20 @@ def find_scene_folders(root: Path) -> list[Path]:
     return folders
 
 
+def resolve_work_dir(scene: Path, work_root: str | Path | None) -> Path:
+    """默认使用场次内 _work；指定根目录时按场次名隔离。"""
+    scene = Path(scene)
+    if work_root is None:
+        return scene / "_work"
+    return Path(work_root).expanduser().resolve() / scene.name
+
+
 def analyze_scene(
     scene: Path,
     args: argparse.Namespace,
     stages: list[str],
 ) -> None:
-    work_dir = scene / "_work"
+    work_dir = resolve_work_dir(scene, args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
     info("[阶段] 时间线（probe）")
@@ -305,7 +329,7 @@ def analyze_scene(
     if "plan" in stages:
         info("[阶段] 生成剪辑清单（plan）")
         assert judge_options is not None
-        labels = load_judge_labels(work_dir, judge_options)
+        labels = load_judge_labels(sentences, work_dir, judge_options)
         if not labels:
             if judge_cache_exists(work_dir, judge_options):
                 warn(
@@ -375,7 +399,7 @@ def analyze_scene(
 
 
 def cut_scene(scene: Path, args: argparse.Namespace) -> None:
-    work_dir = scene / "_work"
+    work_dir = resolve_work_dir(scene, args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     timeline = load_or_build_timeline(scene, work_dir)
     plan = read_json(work_dir / "plan.json", None)
@@ -387,14 +411,20 @@ def cut_scene(scene: Path, args: argparse.Namespace) -> None:
         )
 
     out_dir = Path(args.out_dir).expanduser().resolve() if args.out_dir else None
-    options = CutOptions(encoder=args.encoder, cq=args.cq, out_dir=out_dir)
+    options = CutOptions(
+        encoder=args.encoder,
+        cq=args.cq,
+        out_dir=out_dir,
+        work_dir=work_dir,
+        clean_clips=args.clean_clips,
+    )
     run_cut(scene, timeline, plan, options)
 
 
 def _run_batch_analyze(
     args: argparse.Namespace, stages: list[str]
 ) -> int:
-    root = Path(args.folder)
+    root = Path(args.folder).expanduser().resolve()
     scenes = find_scene_folders(root)
     info(f"[批处理] 共发现 {len(scenes)} 个场次：")
     for index, scene in enumerate(scenes, start=1):
@@ -442,10 +472,11 @@ def _run_analyze(args: argparse.Namespace) -> int:
     _validate_numeric(args)
     ensure_media_tools()
 
+    scene = Path(args.folder).expanduser().resolve()
+    args.folder = str(scene)
     if args.batch:
         return _run_batch_analyze(args, stages)
 
-    scene = Path(args.folder)
     if not scene.is_dir():
         raise CutterError(f"场次文件夹不存在：{scene}")
     analyze_scene(scene, args, stages)
@@ -455,7 +486,7 @@ def _run_analyze(args: argparse.Namespace) -> int:
 def _run_cut(args: argparse.Namespace) -> int:
     _validate_numeric(args)
     ensure_media_tools()
-    scene = Path(args.folder)
+    scene = Path(args.folder).expanduser().resolve()
     if not scene.is_dir():
         raise CutterError(f"场次文件夹不存在：{scene}")
     cut_scene(scene, args)

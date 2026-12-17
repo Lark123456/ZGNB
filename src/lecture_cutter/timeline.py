@@ -162,6 +162,14 @@ def load_or_build_timeline(folder: Path, work_dir: Path) -> Timeline:
     cached = read_json(cache_path, None)
     if _cached_timeline_matches(cached, videos):
         timeline = Timeline.from_dict(cached)
+        paths_changed = False
+        for item, video in zip(timeline.files, videos):
+            current_path = str(video.resolve())
+            if item.path != current_path:
+                item.path = current_path
+                paths_changed = True
+        if paths_changed:
+            atomic_write_json(cache_path, timeline.to_dict())
         info("[时间线] 命中缓存 timeline.json（文件列表与大小一致）")
     else:
         timeline = build_timeline(folder)

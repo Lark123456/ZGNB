@@ -182,7 +182,18 @@ python -m lecture_cutter cut "G:\录像\第01场"
 python -m lecture_cutter cut "G:\录像\第01场" --encoder x264 --out-dir "G:\成片"
 ```
 
-默认输出在 `<场次文件夹>\_work\` 下；用 `--out-dir` 可以把成片放到其他目录。
+默认工作目录和成片输出都在 `<场次文件夹>\_work\` 下；用 `--out-dir` 可以把成片放到其他目录。
+需要把缓存集中放到另一个磁盘时，`analyze` 和 `cut` 都可使用 `--work-dir` 指定根目录，
+实际工作目录为 `<根目录>\<场次名>`；同一场次的 analyze 与 cut 必须使用相同设置。
+
+```powershell
+python -m lecture_cutter analyze "G:\录像\第01场" --work-dir "G:\剪辑缓存"
+python -m lecture_cutter cut "G:\录像\第01场" --work-dir "G:\剪辑缓存" --clean-clips
+```
+
+`--clean-clips` 默认关闭；加上后，只有成片生成、时长读取、对照表写入成功，且成片时长与
+切片累计时长无明显偏差时才删除该场次的 `clips\` 目录，其他缓存、plan、章节文件和成片都会保留。
+无法读取成片时长或时长差异明显时不会清理切片；清理失败也不会影响已完成的成片。
 
 ### 批处理
 
@@ -191,6 +202,7 @@ python -m lecture_cutter analyze "G:\录像" --batch --subject "Python 数据分
 ```
 
 根目录下每个包含视频的子文件夹被视为一个场次；以下划线 `_` 开头的文件夹会被忽略。
+批处理配合 `--work-dir` 时，每个场次分别使用 `<工作根目录>\<场次名>`，不会共用缓存。
 批处理只用于 `analyze`。剪辑可以逐个场次运行，例如：
 
 ```powershell
@@ -226,7 +238,7 @@ python -m lecture_cutter analyze "G:\录像\第01场" --stages plan --subject ".
 
 ## 输出文件说明
 
-每个场次的 `_work` 目录：
+每个场次的工作目录（默认 `<场次>\_work`，指定 `--work-dir` 时为 `<根目录>\<场次名>`）：
 
 | 文件 | 说明 |
 | --- | --- |
@@ -238,9 +250,9 @@ python -m lecture_cutter analyze "G:\录像\第01场" --stages plan --subject ".
 | `plan.json` | 最终剪辑清单：`total`、`kept`、`ranges[{s,e,topic,demo}]` |
 | `plan.txt` | 人类可读清单：每段整场时间、对应文件和文件内时间、时长、主题 |
 | `removed.txt` | 被剔除的 ≥30 秒片段及一句话概括，用于抽查误删 |
-| `clips/` | 按文件拆分后的切片 |
+| `clips/` | 按文件拆分后的切片；`cut --clean-clips` 成功后删除 |
 | `concat.txt` / `chapters.ffmeta` | 拼接清单与章节元数据 |
-| `<场次名>_condensed.mp4` | 浓缩版视频（默认在 `_work`，可用 `--out-dir` 改） |
+| `<场次名>_condensed.mp4` | 浓缩版视频（默认在工作目录，可用 `--out-dir` 改） |
 | `<场次名>_condensed_index.txt` | 浓缩版时间与原始时间的对照表 |
 
 `transcript.json` 的结构保持稳定，方便后续扩展：
@@ -354,6 +366,9 @@ python -m lecture_cutter analyze "G:\录像\第01场" --stages plan --subject ".
   不会误用旧判断。只重跑 `plan` 时，请保持 `--subject`、`--llm-model`、`--window` 与
   `judge` 时一致，否则会找不到对应的判断缓存。
 - 切片名包含源文件、时间、编码方式和 cq，换编码方式不会误用旧切片。
+- 场次文件夹移动或盘符变化后，只要文件名、大小和时长仍与缓存匹配，就会复用时间线，
+  并自动把 `timeline.json` 中的 `path` 更新为当前文件的绝对路径，无需重新 probe 或转写。
+- judge 窗口键包含当前窗口文本的 SHA1 前 8 位；重新转写导致文本变化后，旧窗口判断不会被采用。
 - Ctrl+C 中断后，重新运行同一条命令即可。已经写盘的缓存和切片会被复用；
   正在写一半的临时文件（`.tmp` / `.part`）不会被视为有效结果。
 - 想强制重做某个阶段：删除对应缓存或 `_work` 下相应文件后重跑（谨慎操作）。

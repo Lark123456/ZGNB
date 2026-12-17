@@ -227,6 +227,13 @@ def judge_cache_path(
     return Path(work_dir) / f"judge_{digest}.json"
 
 
+def window_cache_key(window: Window) -> str:
+    """窗口位置 + 当前正文指纹；重新转写后不能复用同序号的旧判断。"""
+    text = "".join(str(item.get("t", "")) for item in window.sentences)
+    fingerprint = sha1_text(text)[:8]
+    return f"{window.lo}-{window.hi}-{fingerprint}"
+
+
 class JudgeCache:
     """judge_<哈希>.json 的读写；只保存成功解析的窗口。"""
 
@@ -239,12 +246,8 @@ class JudgeCache:
         windows = raw.get("windows") if isinstance(raw, dict) else None
         self.windows: dict[str, Any] = windows if isinstance(windows, dict) else {}
 
-    @staticmethod
-    def key(lo: int, hi: int) -> str:
-        return f"{lo}-{hi}"
-
-    def get(self, lo: int, hi: int) -> list[dict[str, Any]] | None:
-        entry = self.windows.get(self.key(lo, hi))
+    def get(self, window: Window) -> list[dict[str, Any]] | None:
+        entry = self.windows.get(window_cache_key(window))
         if not isinstance(entry, dict):
             return None
         ranges = entry.get("ranges")
@@ -252,8 +255,8 @@ class JudgeCache:
             return None
         return ranges
 
-    def put(self, lo: int, hi: int, ranges: list[dict[str, Any]]) -> None:
-        self.windows[self.key(lo, hi)] = {"ranges": ranges}
+    def put(self, window: Window, ranges: list[dict[str, Any]]) -> None:
+        self.windows[window_cache_key(window)] = {"ranges": ranges}
         atomic_write_json(
             self.path,
             {
@@ -294,7 +297,6 @@ class AnthropicBackend:
         response = self._client.messages.create(
             model=self.model,
             max_tokens=4096,
-            temperature=0.0,
             system=system,
             messages=[{"role": "user", "content": user}],
         )
@@ -378,7 +380,7 @@ def judge_transcript(
         options.window,
     )
     pending = [
-        window for window in windows if cache.get(window.lo, window.hi) is None
+        window for window in windows if cache.get(window) is None
     ]
     cached_count = len(windows) - len(pending)
     if cached_count:
@@ -419,17 +421,17 @@ def judge_transcript(
                         f"{str(exc)[:300]}"
                     )
                 else:
-                    cache.put(window.lo, window.hi, ranges)
+                    cache.put(window, ranges)
                 info(f"[判断] 进度 {completed}/{len(pending)}")
 
     labels: dict[int, dict[str, str]] = {}
     for window in windows:
-        ranges = cache.get(window.lo, window.hi)
+        ranges = cache.get(window)
         if ranges:
             labels.update(ranges_to_labels(ranges, window.lo, window.hi))
 
     failed = sum(
-        1 for window in windows if cache.get(window.lo, window.hi) is None
+        1 for window in windows if cache.get(window) is None
     )
     if failed:
         warn(
@@ -449,30 +451,29 @@ def judge_transcript(
 
 
 def load_judge_labels(
-    work_dir: Path, options: JudgeOptions
+    sentences: list[dict[str, Any]],
+    work_dir: Path,
+    options: JudgeOptions,
 ) -> dict[int, dict[str, str]]:
-    """只读已有 judge 缓存，供 plan 阶段使用（不会发起任何请求）。"""
+    """按当前转写重新开窗，只读取与窗口位置及文本指纹都匹配的缓存。"""
     path = judge_cache_path(work_dir, options.model, options.subject, options.window)
     data = read_json(path, None)
     if not isinstance(data, dict):
         return {}
-    windows = data.get("windows")
-    if not isinstance(windows, dict):
+    raw_windows = data.get("windows")
+    if not isinstance(raw_windows, dict):
         return {}
 
     labels: dict[int, dict[str, str]] = {}
-    for key, entry in windows.items():
+    for window in build_windows(sentences, options.window):
+        entry = raw_windows.get(window_cache_key(window))
         if not isinstance(entry, dict):
             continue
         ranges = entry.get("ranges")
         if not isinstance(ranges, list):
             continue
-        match = re.fullmatch(r"(\d+)-(\d+)", str(key))
-        if not match:
-            continue
-        lo, hi = int(match.group(1)), int(match.group(2))
         try:
-            labels.update(ranges_to_labels(ranges, lo, hi))
+            labels.update(ranges_to_labels(ranges, window.lo, window.hi))
         except (TypeError, ValueError, KeyError):
             continue
     return labels

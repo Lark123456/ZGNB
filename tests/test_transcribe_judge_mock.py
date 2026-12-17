@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import re
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from lecture_cutter.judge import (
+    AnthropicBackend,
     JudgeOptions,
-    JudgeCache,
+    build_windows,
     judge_cache_path,
     judge_transcript,
     load_judge_labels,
+    window_cache_key,
 )
 from lecture_cutter.timeline import Timeline, TimelineFile
 from lecture_cutter.transcribe import (
@@ -203,7 +209,7 @@ def test_judge_cache_and_retry_failed_windows(tmp_path: Path) -> None:
     third_result = judge_transcript(sentences, work, options, backend=third)
     assert third.calls == 0
     assert third_result.cached == 3
-    assert load_judge_labels(work, options) == second_result.labels
+    assert load_judge_labels(sentences, work, options) == second_result.labels
 
 
 def test_judge_does_not_cache_bad_output(tmp_path: Path) -> None:
@@ -217,3 +223,108 @@ def test_judge_does_not_cache_bad_output(tmp_path: Path) -> None:
     assert result.failed == 3
     assert result.labels == {}
     assert not judge_cache_path(work, "fake-model", "坏输出", 240).exists()
+
+
+class _LabelByTextLLM:
+    def __init__(self, label: str, topic: str):
+        self.label = label
+        self.topic = topic
+        self.calls = 0
+
+    def complete(self, system: str, user: str) -> str:
+        self.calls += 1
+        section = user.split("【待标注】")[1].split("【下文】")[0]
+        numbers = [
+            int(line.split("]")[0].lstrip("["))
+            for line in section.splitlines()
+            if line.startswith("[")
+        ]
+        return json.dumps(
+            {
+                "ranges": [
+                    {
+                        "from": numbers[0],
+                        "to": numbers[-1],
+                        "label": self.label,
+                        "topic": self.topic,
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+
+def test_judge_and_plan_reject_cache_after_transcript_text_changes(
+    tmp_path: Path,
+) -> None:
+    work = tmp_path / "work"
+    original = _judge_sentences()[:5]
+    changed = [dict(item, t="重新转写后的不同内容") for item in original]
+    options = JudgeOptions(
+        model="fake-model", subject="文本指纹", window=240, workers=1
+    )
+
+    first_llm = _LabelByTextLLM("chat", "旧闲聊")
+    first = judge_transcript(original, work, options, backend=first_llm)
+    assert first.failed == 0
+    assert first.labels[1] == {"label": "chat", "topic": "旧闲聊"}
+
+    old_windows = build_windows(original, options.window)
+    old_key = window_cache_key(old_windows[0])
+    cache_data = json.loads(
+        judge_cache_path(work, options.model, options.subject, options.window).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert old_key in cache_data["windows"]
+    assert re.fullmatch(r"1-5-[0-9a-f]{8}", old_key)
+
+    new_windows = build_windows(changed, options.window)
+    assert window_cache_key(new_windows[0]) != old_key
+    assert load_judge_labels(changed, work, options) == {}
+
+    second_llm = _LabelByTextLLM("teach", "新教学")
+    second = judge_transcript(changed, work, options, backend=second_llm)
+    assert second_llm.calls == 1
+    assert second.cached == 0
+    assert second.failed == 0
+    assert second.labels[1] == {"label": "teach", "topic": "新教学"}
+    assert load_judge_labels(changed, work, options) == second.labels
+
+    third_llm = _LabelByTextLLM("chat", "不应请求")
+    third = judge_transcript(changed, work, options, backend=third_llm)
+    assert third_llm.calls == 0
+    assert third.cached == 1
+    assert load_judge_labels(original, work, options) == first.labels
+
+
+def test_anthropic_complete_omits_temperature(monkeypatch) -> None:
+    captured: dict = {}
+
+    class FakeMessages:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text='{"ranges":[]}')]
+            )
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client"] = kwargs
+            self.messages = FakeMessages()
+
+    fake_module = SimpleNamespace(Anthropic=FakeClient)
+    monkeypatch.setitem(sys.modules, "anthropic", fake_module)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+
+    backend = AnthropicBackend("test-model")
+    result = backend.complete("system-prompt", "user-prompt")
+
+    assert result == '{"ranges":[]}'
+    assert "temperature" not in captured
+    assert captured["model"] == "test-model"
+    assert captured["max_tokens"] == 4096
+    assert captured["system"] == "system-prompt"
+    assert captured["messages"] == [{"role": "user", "content": "user-prompt"}]
+    assert captured["client"]["max_retries"] == 5
+    assert captured["client"]["timeout"] == 180.0

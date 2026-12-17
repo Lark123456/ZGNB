@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 
 import pytest
 
-from lecture_cutter.cut import CutOptions, run_cut
+import lecture_cutter.cut as cut_module
+from lecture_cutter.cut import (
+    CutOptions,
+    _concat_failure_advice,
+    run_cut,
+)
+from lecture_cutter.plan import write_plan_outputs
 from lecture_cutter.timeline import load_or_build_timeline
 from lecture_cutter.utils import CutterError
 
@@ -147,3 +154,150 @@ def test_cut_nvenc(make_scene) -> None:
     result = run_cut(scene, timeline, plan, CutOptions(encoder="nvenc", cq=23))
     assert result.output.exists()
     assert 7.0 <= result.duration <= 9.5
+
+
+@requires_ffmpeg
+def test_chapter_and_index_limit_topics_but_plan_keeps_all(
+    make_scene, probe_json
+) -> None:
+    scene = make_scene("主题截断", durations=(8,))
+    timeline = load_or_build_timeline(scene, scene / "_work")
+    full_topic = "主题一 / 主题二 / 主题三 / 主题四"
+    display_topic = "主题一 / 主题二 / 主题三…"
+    plan = _plan(timeline, [(0, 4, full_topic)])
+
+    write_plan_outputs(
+        scene / "_work",
+        plan,
+        [],
+        timeline,
+    )
+    result = run_cut(scene, timeline, plan, CutOptions(encoder="x264"))
+
+    plan_json = json.loads((scene / "_work" / "plan.json").read_text(encoding="utf-8"))
+    assert plan_json["ranges"][0]["topic"] == full_topic
+    assert full_topic in (scene / "_work" / "plan.txt").read_text(encoding="utf-8")
+
+    chapters = probe_json(result.output, "-show_chapters")["chapters"]
+    assert len(chapters) == 1
+    title = chapters[0]["tags"]["title"]
+    assert display_topic in title
+    assert "主题四" not in title
+
+    index_text = result.index_file.read_text(encoding="utf-8")
+    assert display_topic in index_text
+    assert "主题四" not in index_text
+    assert full_topic not in index_text
+
+
+def test_concat_error_advice_only_for_media_parameter_mismatch() -> None:
+    raw_error = (
+        "命令执行失败（退出码 1）：\nffmpeg -f concat -i concat.txt\n"
+        "--- 错误输出末尾 1500 字符 ---\n"
+        "concat.txt: No such file or directory"
+    )
+    assert _concat_failure_advice(raw_error) == ""
+
+    unrelated_parameter = raw_error.replace(
+        "concat.txt: No such file or directory",
+        "width=160 height=90",
+    )
+    assert _concat_failure_advice(unrelated_parameter) == ""
+
+    mismatch_error = raw_error.replace(
+        "concat.txt: No such file or directory",
+        "Stream 0:0: codec parameters mismatch: resolution changed 1920x1080 -> 1280x720",
+    )
+    advice = _concat_failure_advice(mismatch_error)
+    assert "分辨率" not in advice
+    assert "媒体参数可能不一致" in advice
+    assert "--encoder x264" in advice
+
+
+@requires_ffmpeg
+def test_run_cut_concat_error_puts_ffmpeg_error_first(
+    make_scene, monkeypatch
+) -> None:
+    scene = make_scene("拼接失败", durations=(8,))
+    timeline = load_or_build_timeline(scene, scene / "_work")
+    plan = _plan(timeline, [(0, 4, "测试")])
+    original_error = (
+        "命令执行失败（退出码 1）：\nffmpeg -f concat\n"
+        "--- 错误输出末尾 1500 字符 ---\n"
+        "moov atom not found"
+    )
+
+    real_run_ffmpeg = cut_module.run_ffmpeg
+
+    def fail_concat(args, **kwargs):
+        if "-f" in args and "concat" in args:
+            raise CutterError(original_error)
+        return real_run_ffmpeg(args, **kwargs)
+
+    monkeypatch.setattr(cut_module, "run_ffmpeg", fail_concat)
+
+    with pytest.raises(CutterError) as exc_info:
+        run_cut(scene, timeline, plan, CutOptions(encoder="x264"))
+
+    message = str(exc_info.value)
+    assert message.startswith(original_error)
+    assert "拼接失败。常见原因" not in message
+    assert "--encoder x264 重新编码" not in message
+
+
+@requires_ffmpeg
+def test_clean_clips_keeps_clips_when_final_duration_validation_fails(
+    make_scene, monkeypatch
+) -> None:
+    scene = make_scene("校验失败不清理", durations=(8,))
+    timeline = load_or_build_timeline(scene, scene / "_work")
+    plan = _plan(timeline, [(0, 4, "测试")])
+    real_probe_duration = cut_module.probe_duration
+
+    def fail_final_probe(path):
+        if path.name.endswith("_condensed.mp4"):
+            raise CutterError("无法读取成片时长")
+        return real_probe_duration(path)
+
+    monkeypatch.setattr(cut_module, "probe_duration", fail_final_probe)
+
+    with pytest.raises(CutterError, match="无法读取成片时长"):
+        run_cut(
+            scene,
+            timeline,
+            plan,
+            CutOptions(encoder="x264", clean_clips=True),
+        )
+
+    assert (scene / "_work" / "clips").is_dir()
+    assert list((scene / "_work" / "clips").glob("*.mp4"))
+
+
+@requires_ffmpeg
+def test_clean_clips_keeps_clips_when_duration_differs_materially(
+    make_scene, monkeypatch
+) -> None:
+    scene = make_scene("时长偏差不清理", durations=(8,))
+    timeline = load_or_build_timeline(scene, scene / "_work")
+    plan = _plan(timeline, [(0, 4, "测试")])
+    real_probe_duration = cut_module.probe_duration
+
+    def inflate_final_duration(path):
+        duration = real_probe_duration(path)
+        if path.name.endswith("_condensed.mp4"):
+            return duration + 30.0
+        return duration
+
+    monkeypatch.setattr(cut_module, "probe_duration", inflate_final_duration)
+
+    result = run_cut(
+        scene,
+        timeline,
+        plan,
+        CutOptions(encoder="x264", clean_clips=True),
+    )
+
+    assert result.output.exists()
+    assert result.index_file.exists()
+    assert (scene / "_work" / "clips").is_dir()
+    assert list((scene / "_work" / "clips").glob("*.mp4"))
