@@ -1,0 +1,38 @@
+# 运行产物与本地模型/截图
+_work/
+.tools/
+.models/
+.screenshots/
+
+# 视频与音频
+*.mp4
+*.mkv
+*.flv
+*.ts
+*.mov
+*.m4v
+*.webm
+*.avi
+*.wav
+*.mp3
+
+# 环境与密钥
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# 临时文件
+*.tmp
+*.part
